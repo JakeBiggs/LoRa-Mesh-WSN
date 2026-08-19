@@ -25,11 +25,8 @@
 #include <WiFi.h>
 #include <MySQL.h>
 #include "secrets.h"
-#include "ECC_custom.h"
+#include "ECC.h"
 #include "Encryption.h"
-#include "ECDH_unit_tests.h"
-//#include "DiffieHellman.h"
-//#include "DH unit tests.h"
 #include "profiling.h"
 
 #define KEY_LENGTH 32 //32 for ECC, 128 for DH1024
@@ -313,9 +310,9 @@ void setup() {
     //test_dh_known_values();
     //testFullDH();
 
-    //ECC Unit Tests
-    extended_test();
-    local_test(); //ECC unit tests
+    //ECC Unit Tests (kept in ECDH_unit_tests.h -- run on PC/standalone, not at boot)
+    //extended_test();
+    //local_test();
 
     Serial.print("Generating Keys");
     auto keys = generate_keys();
@@ -772,7 +769,15 @@ createPacket(uint64_t senderId, uint64_t recvId, const std::vector <uint8_t> &da
  */
 Packet decodePacket(const std::vector <uint8_t> &packetData) {
     Packet packet;
+    memset(&packet, 0, sizeof(packet));
     int index = 0;
+
+    // Minimum header: senderId(8) + receiverId(8) + hopCount(4) + packetType(4) + dataType(4)
+    const int HEADER_SIZE = 28;
+    if (packetData.size() < HEADER_SIZE) {
+        both.printf("Packet too short (%u bytes), dropping\n", packetData.size());
+        return packet;
+    }
 
     memcpy(&packet.senderId, packetData.data() + index, sizeof(packet.senderId));
     index += sizeof(packet.senderId);
@@ -790,12 +795,28 @@ Packet decodePacket(const std::vector <uint8_t> &packetData) {
                 packet.senderId, packet.receiverId, packet.hopCount, packet.packetType, packet.dataType);
 
     if (packet.dataType == DataType::FLOAT) {
+        if (packetData.size() < index + sizeof(packet.data.floatData)) {
+            both.printf("Packet missing float payload, dropping\n");
+            return packet;
+        }
         memcpy(&packet.data.floatData, packetData.data() + index, sizeof(packet.data.floatData));
     } else if (packet.dataType == DataType::UINT64) {
+        if (packetData.size() < index + sizeof(packet.data.uint64Data)) {
+            both.printf("Packet missing uint64 payload, dropping\n");
+            return packet;
+        }
         memcpy(&packet.data.uint64Data, packetData.data() + index, sizeof(packet.data.uint64Data));
     } else if (packet.dataType == DataType::KEY) {
+        if (packetData.size() < index + sizeof(packet.data.keyData)) {
+            both.printf("Packet missing key payload, dropping\n");
+            return packet;
+        }
         memcpy(packet.data.keyData, packetData.data() + index, sizeof(packet.data.keyData));
     } else if (packet.dataType == DataType::ENCRYPTED_FLOAT) {
+        if (packetData.size() < index + sizeof(packet.data.encryptedData)) {
+            both.printf("Packet missing encrypted payload, dropping\n");
+            return packet;
+        }
         memcpy(packet.data.encryptedData, packetData.data() + index, sizeof(packet.data.encryptedData));
     }
 
@@ -937,6 +958,11 @@ int handlePacket(Packet packet) {
     // Returns 0 if successful, -1 if failed
     both.printf("Handling packet from [%llu] to [%llu], type [%d]\n", packet.senderId, packet.receiverId, packet.packetType);
 
+    // Reject null-sender packets (zeroed decode result or garbage frames)
+    if (packet.senderId == 0) {
+        return 0;
+    }
+
     if (packet.senderId == chipId && packet.packetType != PacketType::BROADCAST) {
         return 0;
     } else if (packet.senderId == chipId && packet.packetType == PacketType::BROADCAST) {
@@ -1023,8 +1049,15 @@ int handlePacket(Packet packet) {
     if (packet.packetType == PacketType::SECURE) {
         addLogEntry("Received Secure Packet from [" + String(packet.senderId) + "]");
 
+        NodeInfo* senderNode = findNode(packet.senderId);
+        if (!senderNode) {
+            // No public key for this sender -- cannot decrypt. Drop.
+            addLogEntry("Secure packet from unknown node, dropping");
+            return 0;
+        }
+
         // Decrypt the data
-        std::array<uint8_t, KEY_LENGTH> sharedSecret = compute_shared_secret(privateKey, findNode(packet.senderId)->publicKey);
+        std::array<uint8_t, KEY_LENGTH> sharedSecret = compute_shared_secret(privateKey, senderNode->publicKey);
         std::array<uint8_t, PRIV_KEY_LENGTH> sharedSecret32 = KDF(sharedSecret);
         uint8_t encryptedData[AES_BLOCK_SIZE];
         for (int i = 0; i < AES_BLOCK_SIZE; i++) {
