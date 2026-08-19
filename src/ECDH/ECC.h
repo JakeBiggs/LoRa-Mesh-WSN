@@ -185,9 +185,6 @@ void add_mod_p(uint8_t res[32], const uint8_t a[32], const uint8_t b[32]) {
         res[i] = c;
         c >>= 8;
     }
-    
-    // Additional normalization
-    normalize(res);
 }
 
 // Field subtraction: res = a - b mod p
@@ -212,9 +209,6 @@ void sub_mod_p(uint8_t res[32], const uint8_t a[32], const uint8_t b[32]) {
         res[i] = c;
         c >>= 8;
     }
-    
-    // Additional normalization
-    normalize(res);
 }
 
 // Field multiplication: res = a * b mod p
@@ -245,12 +239,20 @@ void mul_mod_p(uint8_t res[32], const uint8_t a[32], const uint8_t b[32]) {
         product[i] &= 0xff;
     }
 
-    // Final reduction step
-    uint64_t carry = product[31] >> 7;
-    product[31] &= 0x7f;
-    product[0] += 19 * carry;
+    // Final reduction step: fold bit 255 into bit 0 via 2^255 = 19 mod p.
+    // Propagation can push a fresh carry into bit 255, so repeat the
+    // fold+propagate cycle (two rounds covers a full 512-bit product).
+    for (int round = 0; round < 2; round++) {
+        for (int i = 0; i < 31; i++) {
+            product[i + 1] += product[i] >> 8;
+            product[i] &= 0xff;
+        }
+        uint64_t carry = product[31] >> 7;
+        product[31] &= 0x7f;
+        product[0] += 19 * carry;
+    }
 
-    // Propagate final carries
+    // Final carry propagation
     for (int i = 0; i < 31; i++) {
         product[i + 1] += product[i] >> 8;
         product[i] &= 0xff;
@@ -446,27 +448,28 @@ void scalar_mult(uint8_t result[32], const uint8_t scalar[32], const uint8_t poi
     Helper Functions for Testing.
     -------------------------------------------------------------------------- */
  
-// Convert a hex string to a 32-byte array with correct endianness for RFC7748
+// Convert a hex string to a 32-byte array (RFC7748 uses little-endian wire format,
+// so byte 0 of the array is the FIRST hex pair -- no byte reversal needed)
 std::array<uint8_t, 32> hex_to_bytes(const std::string &hex) {
     assert(hex.size() == 64);
     std::array<uint8_t, 32> bytes{};
     
-    // Parse hex string with endianness correction
+    // Parse hex string directly: hex[0..1] -> bytes[0] (LSB first, per RFC7748)
     for (size_t i = 0; i < 32; i++) {
-        std::string byteString = hex.substr(62 - i * 2, 2); // Reverse byte order
+        std::string byteString = hex.substr(i * 2, 2);
         bytes[i] = (uint8_t)std::stoul(byteString, nullptr, 16);
     }
     return bytes;
 }
 
-// Convert bytes to a hex string with correct endianness for RFC7748
+// Convert bytes to a hex string (RFC7748 little-endian wire format: bytes[0] first)
 std::string bytes_to_hex(const std::array<uint8_t, 32> &bytes) {
     std::string result;
     result.reserve(64);
     char hex[3];
     
-    // Print bytes with endianness correction
-    for (int i = 31; i >= 0; i--) {
+    // Print bytes in array order (LSB first, per RFC7748)
+    for (int i = 0; i < 32; i++) {
         sprintf(hex, "%02x", bytes[i]);
         result += hex;
     }
